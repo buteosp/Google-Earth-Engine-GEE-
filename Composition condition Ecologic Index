@@ -1,0 +1,592 @@
+/ =====================================================================================
+// SCRIPT GEE: ÍNDICE COMPUESTO DE CONDICIÓN (OBJ. 1 + OBJ. 2 INTEGRADO) - v5
+// =====================================================================================
+// Este script elabora un índice compuesto para evaluar la condición de los hábitats
+// costeros de Cataluña, incorporando ahora dos versiones del NDWI:
+// - NDWI de McFeeters para detección de cuerpos de agua.
+// - NDWI de Gao para humedad de vegetación/suelo.
+// =====================================================================================
+var habitatsLitorals = ee.FeatureCollection('projects/ee-litorals-restauracio/assets/Hab_litorals_catv4');
+Map.addLayer(habitatsLitorals, {color: 'FFFF00'}, 'Límite Hábitats Litorales');
+// =====================================================================================
+// 0. ÍNDICE COMPUESTO: CONFIGURACIÓN CLAVE (AJUSTAR POR EL USUARIO)
+// =====================================================================================
+
+// ---- A. IDs de los ASSETS ----
+var ASSET_ID_MAPA_HABITATS_CATALUNYA = 'projects/ee-litorals-restauracio/assets/Hab_litorals_catv4';
+var ASSET_ID_CONECO_INTERES = 'projects/ee-litorals-restauracio/assets/CONECO_INTERES_TERR_MAR_FLUV';
+var ASSET_ID_CONECO_INDICE = 'projects/ee-litorals-restauracio/assets/CONECO_INDX_CONNEC_TERR_GRAL';
+var PROPIEDAD_INDICE_CONECO = 'GRIDCODE';
+var PROPIEDAD_TIPO_HABITAT = 'H1';
+
+// ---- INTEGRACIÓN OBJETIVO 1: Se añaden los assets de cobertura del suelo. ----
+var ASSET_ID_COBERTURA_2009 = 'projects/ee-litorals-restauracio/assets/cobertes-sol-v1r0-2009';
+var ASSET_ID_COBERTURA_2023 = 'projects/ee-litorals-restauracio/assets/cobertes-sol-v1r0-2023';
+
+
+// ---- B. PESOS DEL ÍNDICE COMPUESTO ----
+// Asigna un peso a cada variable. La suma DEBE ser 1.0.
+var PESOS = {
+  // Factores de Vegetación y Humedad
+  NDVI: 0.20,             // Ajustado para dejar espacio a los dos NDWI
+  NDWI_McFeeters: 0.10,   // *** CAMBIO CLAVE AQUÍ: Nuevo peso para NDWI de McFeeters (agua abierta) ***
+  NDWI_Gao: 0.20,         // *** CAMBIO CLAVE AQUÍ: Nuevo peso para NDWI de Gao (humedad vegetación/suelo) ***
+
+  // Factores de Presión Antrópica
+  presionCambioUso: 0.1, // Mayor presión (pérdida de suelo natural) es peor.
+  //amenaza: 0.1,           // Menor amenaza es mejor.
+
+  // Factores de Conectividad y Valor Ecológico
+  distanciaConecoInteres: 0.15, // Menor distancia a puntos de interés es mejor.
+  indiceConecoGeneral: 0.15,    // Mayor valor del índice es mejor.
+  valorInteresVGI: 0.10      // Ajustado para dejar espacio a los dos NDWI
+};
+
+
+// ---- C. UMBRALES DE CLASIFICACIÓN FINAL ----
+var UMBRAL_CONDICION_MALA = 0.45;
+var UMBRAL_CONDICION_BUENA = 0.61;
+// *** NUEVO UMBRAL PARA ESCENARIO 2 ***
+var UMBRAL_PERCENTIL_10 = 0.45; // Reemplaza este valor por el que obtuviste en la consola.
+
+// --- D. Definir Grupos de Hábitat e Índices a Calcular ---
+// En los grupos de hábitat, se sigue pidiendo 'NDWI' como genérico,
+// pero internamente el script calculará ambos.
+var habitatGroups = [
+  { name: 'Ambientes litorales y salinos', codes: ['14a', '15a', '15c', '15d', '16a', '16b','16c', '18a','18b','18c'], indices: ['NDWI_Gao','NDVI'], startDate: '2021-04-01', endDate: '2021-07-30' },
+  { name: 'Aguas continentales', codes: ['21a','22c','24c'], indices: ['NDWI_McFeeters'], startDate: '2021-10-01', endDate: '2022-03-31' },
+  { name: 'Zonas húmedas y marismas', codes: ['24a','53a', '53c', '53d', '53e'], indices: ['NDWI_Gao', 'NDVI'], startDate: '2021-04-01', endDate: '2021-07-31' }
+];
+
+var TIPOS_HABITATS_COSTEROS_SALINOS = habitatGroups.map(function(g) { return g.codes; }).reduce(function(a, c) { return a.concat(c); }, []);
+
+
+// =====================================================================================
+// 1. CARGA DE DATOS Y PRE-PROCESAMIENTO
+// =====================================================================================
+
+// Carga de polígonos de hábitats
+var habitatsCosterosSalinos = ee.FeatureCollection(ASSET_ID_MAPA_HABITATS_CATALUNYA)
+  .filter(ee.Filter.inList(PROPIEDAD_TIPO_HABITAT, TIPOS_HABITATS_COSTEROS_SALINOS));
+var regionAnalisis = habitatsCosterosSalinos.geometry().bounds();
+Map.centerObject(regionAnalisis, 9);
+
+// ---- INTEGRACIÓN OBJETIVO 1: Se calcula el mapa de transición de uso del suelo. ----
+var naturales_vals = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 37, 38, 39, 41];
+var antropizadas_vals = [1, 2, 3, 4, 5, 6, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 40];
+var cobertura2009 = ee.Image(ASSET_ID_COBERTURA_2009);
+var cobertura2023 = ee.Image(ASSET_ID_COBERTURA_2023);
+var cat2009 = ee.Image(0).where(cobertura2009.remap(naturales_vals, ee.List.repeat(1, naturales_vals.length)), 1)
+                           .where(cobertura2009.remap(antropizadas_vals, ee.List.repeat(2, antropizadas_vals.length)), 2);
+var cat2023 = ee.Image(0).where(cobertura2023.remap(naturales_vals, ee.List.repeat(1, naturales_vals.length)), 1)
+                           .where(cobertura2023.remap(antropizadas_vals, ee.List.repeat(2, antropizadas_vals.length)), 2);
+var mapaTransicion = cat2009.multiply(10).add(cat2023).rename('transicion');
+var areaPerdida = mapaTransicion.eq(12);
+var areaPixel_ha = ee.Image.pixelArea().divide(10000);
+
+Map.addLayer(areaPerdida.selfMask(), {palette: 'red'}, 'Áreas de Pérdida Natural (2009-2023)', false);
+
+// =====================================================================================
+// 2. CÁLCULO DE INDICADORES RASTER (NDVI, NDWI_McFeeters, NDWI_Gao, Conectividad)
+// =====================================================================================
+
+
+var indiceConecoGeneral = ee.FeatureCollection(ASSET_ID_CONECO_INDICE).filterBounds(regionAnalisis)
+  .reduceToImage({ properties: [PROPIEDAD_INDICE_CONECO], reducer: ee.Reducer.mean() })
+  .rename('indiceConecoGeneral').unmask(0);
+
+var conecoInteresPuntos = ee.FeatureCollection(ASSET_ID_CONECO_INTERES);
+// 1. Crear los buffers de 1km alrededor de los puntos.
+var conecoInteresBuffer = conecoInteresPuntos.map(function(f) {
+  return f.buffer(1000);
+});
+// 2. Crear una imagen binaria: 1 dentro de los buffers, 0 fuera.
+// Esta imagen ya está efectivamente normalizada (0 o 1).
+var distConeco_norm_img = ee.Image(0).toFloat()
+  .paint(conecoInteresBuffer, 1) // Pinta valor 1 dentro de los polígonos del buffer
+  .rename('norm_distConecoInteres'); // Le damos el nombre final directamente.
+
+var addSpectralIndices = function(image) {
+  var img_norm = image.divide(10000);
+  var ndvi = img_norm.normalizedDifference(['B8', 'B4']).rename('NDVI');
+  
+  // *** CAMBIO CLAVE AQUÍ: Cálculo de NDWI_McFeeters (Green - NIR) ***
+  var ndwi_mcfeeters = img_norm.normalizedDifference(['B3', 'B8']).rename('NDWI_McFeeters');
+  // *** CAMBIO CLAVE AQUÍ: Cálculo de NDWI_Gao (NIR - SWIR) ***
+  var ndwi_gao = img_norm.normalizedDifference(['B8', 'B11']).rename('NDWI_Gao');
+  
+  // Retorna todas las bandas calculadas
+  return image.addBands([ndvi, ndwi_mcfeeters, ndwi_gao]);
+};
+
+var combinedIndicatorImages = ee.List([]);
+habitatGroups.forEach(function(group) {
+  var groupHabitats = habitatsCosterosSalinos.filter(ee.Filter.inList(PROPIEDAD_TIPO_HABITAT, group.codes));
+  var groupMask = ee.Image(0).toByte().paint(groupHabitats, 1, 1).mask();
+  var groupMediana = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterDate(group.startDate, group.endDate)
+    .filterBounds(groupHabitats.geometry().bounds())
+    .filterMetadata('CLOUDY_PIXEL_PERCENTAGE', 'less_than', 10)
+    .map(addSpectralIndices).median();
+
+  var currentGroupIndicators = ee.Image([]);
+  
+  // Se añaden .toFloat() a TODAS las bandas (reales y de relleno) para asegurar
+  // que el tipo de dato sea idéntico (Float genérico) en todas las imágenes.
+  if (group.indices.indexOf('NDVI') > -1) {
+    currentGroupIndicators = currentGroupIndicators.addBands(groupMediana.select('NDVI').toFloat());
+  } else {
+    currentGroupIndicators = currentGroupIndicators.addBands(ee.Image(0).toFloat().rename('NDVI'));
+  }
+
+  // *** CAMBIO CLAVE AQUÍ: Aseguramos que ambas bandas NDWI estén presentes ***
+  // No hay un 'if' para NDWI_McFeeters o NDWI_Gao basado en group.indices,
+  // ya que queremos que ambas bandas estén siempre disponibles para la normalización.
+  // Si un grupo no es propicio para un NDWI específico, sus valores serán bajos/cercanos a cero,
+  // lo cual es manejado por la normalización.
+  currentGroupIndicators = currentGroupIndicators.addBands(groupMediana.select('NDWI_McFeeters').toFloat());
+  currentGroupIndicators = currentGroupIndicators.addBands(groupMediana.select('NDWI_Gao').toFloat());
+  currentGroupIndicators = currentGroupIndicators.addBands(distConeco_norm_img.rename('distanciaConecoInteres'));
+  currentGroupIndicators = currentGroupIndicators
+    .addBands(indiceConecoGeneral)
+    .updateMask(groupMask);
+  
+  combinedIndicatorImages = combinedIndicatorImages.add(currentGroupIndicators);
+});
+
+var indicadoresRaster = ee.ImageCollection(combinedIndicatorImages).mosaic();
+
+// // =====================================================================================
+// // 3. NORMALIZACIÓN DE INDICADORES RASTER
+// // =====================================================================================
+
+// // --- PASO 1: OBTENER ESTADÍSTICAS POR PERCENTILES (EJECUTAR UNA VEZ) ---
+// // *** IMPORTANTE: DEBES DESCOMENTAR Y EJECUTAR ESTE BLOQUE PARA OBTENER LOS NUEVOS PERCENTILES
+// // PARA 'NDWI_McFeeters' y 'NDWI_Gao' y luego copiarlos en el objeto 'percentiles' de abajo. ***
+// var stats = indicadoresRaster.reduceRegion({
+//   reducer: ee.Reducer.percentile([2, 98]),
+//   geometry: regionAnalisis,
+//   scale: 60,
+//   maxPixels: 1e13,
+//   tileScale: 16
+// });
+// print('✅ COPIA Y PEGA ESTOS NUEVOS VALORES DE PERCENTILES:', stats);
+
+
+var percentiles = {
+  // Estos son valores de ejemplo. ¡Debes reemplazarlos con los obtenidos de la ejecución anterior!
+  "NDVI_p2": -0.05002718158528387, "NDVI_p98":0.8476109964991002,
+  "NDWI_McFeeters_p2": -0.7616552741594296, "NDWI_McFeeters_p98": 0.16773856205055557, // *** CAMBIO CLAVE AQUÍ: Nuevos percentiles para McFeeters ***
+  "NDWI_Gao_p2": -0.15224125280892742, "NDWI_Gao_p98": 0.3631810651900126, // *** CAMBIO CLAVE AQUÍ: Nuevos percentiles para Gao ***
+  "distanciaConecoInteres_p2": 0, "distanciaConecoInteres_p98": 0,
+  "indiceConecoGeneral_p2": 0, "indiceConecoGeneral_p98": 13.000000000000004
+};
+
+var normalizeByPercentile = function(image, bandName, p) {
+  return image.select(bandName).subtract(p[bandName + '_p2'])
+    .divide(ee.Number(p[bandName + '_p98']).subtract(p[bandName + '_p2']))
+    .clamp(0, 1);
+};
+
+var ndvi_norm_img = normalizeByPercentile(indicadoresRaster, 'NDVI', percentiles);
+var ndwi_mcfeeters_norm_img = normalizeByPercentile(indicadoresRaster, 'NDWI_McFeeters', percentiles); // *** CAMBIO CLAVE AQUÍ ***
+var ndwi_gao_norm_img = normalizeByPercentile(indicadoresRaster, 'NDWI_Gao', percentiles);             // *** CAMBIO CLAVE AQUÍ ***
+
+var indiceConeco_norm_img = normalizeByPercentile(indicadoresRaster, 'indiceConecoGeneral', percentiles);
+
+var indicadoresNormalizados = ndvi_norm_img.rename('norm_ndvi')
+  .addBands(ndwi_mcfeeters_norm_img.rename('norm_ndwi_mcfeeters')) // *** CAMBIO CLAVE AQUÍ ***
+  .addBands(ndwi_gao_norm_img.rename('norm_ndwi_gao'))             // *** CAMBIO CLAVE AQUÍ ***
+  .addBands(distConeco_norm_img.rename('norm_distConecoInteres'))
+  .addBands(indiceConeco_norm_img.rename('norm_indiceConeco'));
+
+// =====================================================================================
+// SECCIÓN 4 CORREGIDA: CÁLCULO DEL ÍNDICE COMPUESTO POR POLÍGONO DE HÁBITAT
+// =====================================================================================
+
+var statsPorPoligono = indicadoresNormalizados.reduceRegions({
+  collection: habitatsCosterosSalinos,
+  reducer: ee.Reducer.mean(),
+  scale: 30,
+  tileScale: 8
+});
+
+var habitatsConIndice = statsPorPoligono.map(function(feature) {
+  // --- FUNCIÓN AUXILIAR PARA MANEJAR NULOS ---
+  var getNumericValue = function(propertyName) {
+    return ee.Number(ee.Algorithms.If(feature.get(propertyName), feature.get(propertyName), 0));
+  };
+  
+  var geom = feature.geometry();
+  var areaTotalHa = ee.Number(geom.area()).divide(10000);
+
+  var areaPerdidaStats = areaPixel_ha.updateMask(areaPerdida).reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: geom,
+    scale: 30,
+    maxPixels: 1e9
+  });
+  
+  var areaPerdidaHa = ee.Number(ee.Algorithms.If(areaPerdidaStats.get('area'), areaPerdidaStats.get('area'), 0));
+  var presionCambioUso = ee.Number(ee.Algorithms.If(areaTotalHa.gt(0), areaPerdidaHa.divide(areaTotalHa), 0));
+  var presionCambioUso_norm = ee.Number(1).subtract(presionCambioUso);
+  
+  var vgi_interes = ee.Number(ee.Algorithms.If(feature.get('VGI_Intere'), feature.get('VGI_Intere'), 0));
+  var vgi_interes_norm = vgi_interes.divide(10);
+  // NOTA: Estos son los 'aportes' ya ponderados.
+  // --- Cálculo de aportes ponderados ---
+  var aporte_ndvi = getNumericValue('norm_ndvi').multiply(PESOS.NDVI);
+  var aporte_ndwi_mcfeeters = getNumericValue('norm_ndwi_mcfeeters').multiply(PESOS.NDWI_McFeeters);
+  var aporte_ndwi_gao = getNumericValue('norm_ndwi_gao').multiply(PESOS.NDWI_Gao);
+  var aporte_presionCambio = presionCambioUso_norm.multiply(PESOS.presionCambioUso);
+  var aporte_distConeco = getNumericValue('norm_distConecoInteres').multiply(PESOS.distanciaConecoInteres);
+  var aporte_indiceConeco = getNumericValue('norm_indiceConeco').multiply(PESOS.indiceConecoGeneral);
+  var aporte_vgi = vgi_interes_norm.multiply(PESOS.valorInteresVGI);
+
+  // --- Suma para obtener el índice final ---
+  var indice_final = ee.Number(0)
+    .add(aporte_ndvi)
+    .add(aporte_ndwi_mcfeeters)
+    .add(aporte_ndwi_gao)
+    .add(aporte_presionCambio)
+    .add(aporte_distConeco)
+    .add(aporte_indiceConeco)
+    .add(aporte_vgi);
+
+  // --- Clasificación Escenario 1: Condición General ---
+  var condicionTexto = ee.String(ee.Algorithms.If(indice_final.gte(UMBRAL_CONDICION_BUENA), 'Buena Condicion',
+    ee.Algorithms.If(indice_final.lt(UMBRAL_CONDICION_MALA), 'Mala Condicion', 'Condicion Regular')));
+    
+  var condicionCodigo = ee.Number(ee.Algorithms.If(indice_final.gte(UMBRAL_CONDICION_BUENA), 3,
+    ee.Algorithms.If(indice_final.lt(UMBRAL_CONDICION_MALA), 1, 2)));
+
+  // --- Clasificación Escenario 2: Prioridad de Restauración ---
+  var prioridadRestauracion = ee.Number(ee.Algorithms.If(
+    indice_final.lte(UMBRAL_PERCENTIL_10), // Asegúrate de tener esta variable definida en la sección 0
+    1, // Prioritario
+    0  // No prioritario
+  ));
+
+  // --- Devolver el feature con TODAS las propiedades nuevas ---
+  return feature.set({
+    'INDICE_CONDICION': indice_final,
+  'CONDICION_FINAL': condicionTexto,    // Clasificación Escenario 1
+    'CONDICION_CODE': condicionCodigo,    // Código numérico Escenario 1
+    'PRIORIDAD_REST': prioridadRestauracion, // *** NUEVA PROPIEDAD ESCENARIO 2 ***
+    'aporte_NDVI': aporte_ndvi,
+    'aporte_NDWI_McFeeters': aporte_ndwi_mcfeeters,
+    'aporte_NDWI_Gao': aporte_ndwi_gao,
+    'aporte_PresionCambioUso': aporte_presionCambio,
+    'aporte_DistConeco': aporte_distConeco,
+    'aporte_IndiceConeco': aporte_indiceConeco,
+    'aporte_VGI': aporte_vgi,
+    'norm_ndvi': feature.get('norm_ndvi'),
+    'norm_ndwi_mcfeeters': feature.get('norm_ndwi_mcfeeters'),
+    'norm_ndwi_gao': feature.get('norm_ndwi_gao'),
+    'norm_distConecoInteres': feature.get('norm_distConecoInteres'),
+    'norm_indiceConeco': feature.get('norm_indiceConeco')
+  });
+});
+
+// // --- CÁLCULO DEL UMBRAL PARA ESCENARIO 2 (EJECUTAR UNA VEZ) ---
+// // Descomenta este bloque, ejecuta el script y copia el valor de 'p10' que aparece en la Consola.
+
+// var umbral_p10_calc = habitatsConIndice.reduceColumns({
+//   reducer: ee.Reducer.percentile([10]),
+//   selectors: ['INDICE_CONDICION']
+// });
+// print('✅ VALOR DEL PERCENTIL 10 (P10) - COPIA ESTE NÚMERO:', umbral_p10_calc);
+
+
+// =====================================================================================
+// 5. VISUALIZACIÓN Y EXPORTACIÓN
+// =====================================================================================
+
+var imagenIndice = ee.Image(0).toFloat().paint(habitatsConIndice, 'INDICE_CONDICION').selfMask();
+Map.addLayer(imagenIndice, {min: 0, max: 1, palette: ['FF0000', 'FFFF00', '00FF00']}, 'Índice de Condición (Integrado)');
+
+var imagenClasificada = habitatsConIndice.reduceToImage({
+  properties: ['CONDICION_CODE'],
+  reducer: ee.Reducer.first()
+});
+Map.addLayer(imagenClasificada, {min: 1, max: 3, palette: ['d7191c', 'fdae61', '1a9641']}, 'Clasificación de Condición (Integrado)', true);
+
+// --- Visualización Escenario 2: Priorización para Restauración ---
+// Filtramos la colección para quedarnos solo con los hábitats marcados como prioritarios.
+var habitatsPrioritarios = habitatsConIndice.filter(ee.Filter.eq('PRIORIDAD_REST', 1));
+
+// Añadimos los polígonos prioritarios al mapa con un color rojo intenso para destacarlos.
+Map.addLayer(habitatsPrioritarios, {color: '#FF0000'}, 'Escenario 2: Hábitats Prioritarios para Restauración', false); // Lo dejamos oculto por defecto
+
+var legend = ui.Panel({ style: { position: 'bottom-left', padding: '8px 15px' }});
+var legendTitle = ui.Label({ value: 'Condición del Hábitat', style: { fontWeight: 'bold', fontSize: '16px', margin: '0 0 4px 0', padding: '0' }});
+legend.add(legendTitle);
+var makeRow = function(c, n) { return ui.Panel({widgets:[ui.Label({style:{backgroundColor:c,padding:'8px',margin:'0 0 4px 0'}}),ui.Label({value:n,style:{margin:'0 0 4px 6px'}})],layout:ui.Panel.Layout.Flow('horizontal')}); };
+legend.add(makeRow('#1a9641', 'Buena (>= ' + UMBRAL_CONDICION_BUENA + ')'));
+legend.add(makeRow('#fdae61', 'Regular'));
+legend.add(makeRow('#d7191c', 'Mala (< ' + UMBRAL_CONDICION_MALA + ')'));
+Map.add(legend);
+
+var contributionProperties = [
+  'aporte_NDVI', 
+  'aporte_NDWI_McFeeters',    // *** CAMBIO CLAVE AQUÍ ***
+  'aporte_NDWI_Gao',          // *** CAMBIO CLAVE AQUÍ ***
+  'aporte_PresionCambioUso', 
+  'aporte_DistConeco', 
+  'aporte_IndiceConeco', 
+  'aporte_VGI'
+];
+
+var meanContributions = habitatsConIndice.reduceColumns({
+  reducer: ee.Reducer.mean().repeat(contributionProperties.length),
+  selectors: contributionProperties
+});
+var contributionsList = ee.List(ee.Dictionary(meanContributions).get('mean'));
+var contributionChart = ui.Chart.array.values(contributionsList, 0, contributionProperties)
+  .setChartType('ColumnChart')
+  .setOptions({
+    title: 'Aporte Medio de Cada Variable al Índice Compuesto',
+    hAxis: {title: 'Variable', slantedText: true, slantedTextAngle: 45},
+    vAxis: {title: 'Aporte medio (Valor * Peso)'},
+    legend: {position: 'none'},
+    colors: ['#2E86C1']
+  });
+print('Gráfico de Aporte de Variables:', contributionChart);
+
+
+// =====================================================================================
+// 5.1. Visualización y Exportación de Contribuciones Individuales Ponderadas
+// =====================================================================================
+
+print('Visualizando y exportando contribuciones individuales ponderadas...');
+
+// Define una paleta de colores común para las visualizaciones de contribución (ej. escala de grises o cálida).
+var contributionPalette = ['white', 'red']; // Puedes ajustar la paleta según lo que quieras resaltar.
+
+// Itera sobre cada propiedad de contribución para visualizar y exportar
+contributionProperties.forEach(function(propertyName) {
+  // Crea una imagen raster para la contribución actual
+  var contributionImage = ee.Image(0).toFloat().paint(habitatsConIndice, propertyName).selfMask();
+  
+  // Extrae el nombre del peso del nombre de la propiedad de contribución
+  var weightName = propertyName.replace('aporte_', '');
+  
+  // *** FIX IS HERE: Get the client-side number directly from the PESOS object ***
+  var maxWeightValue = PESOS[weightName]; // This retrieves the plain JavaScript number
+  
+  // Añade la capa al mapa
+  Map.addLayer(contributionImage, {min: 0, max: maxWeightValue, palette: contributionPalette}, 'Contribución Ponderada: ' + propertyName.replace('aporte_', ''),false);
+  
+  // Exporta la imagen a Google Drive
+  Export.image.toDrive({
+    image: contributionImage,
+    description: 'Raster_Contribucion_Ponderada_' + propertyName.replace('aporte_', ''),
+    folder: 'TFM_Resultados_GEE/Contribuciones_Ponderadas', // Crea una subcarpeta para las contribuciones ponderadas
+    fileNamePrefix: 'Contribucion_Ponderada_' + propertyName.replace('aporte_', ''),
+    region: regionAnalisis,
+    scale: 10,
+    maxPixels: 1e13
+  });
+});
+
+// ---
+// =====================================================================================
+// 5.2. Visualización y Exportación de Indicadores Normalizados (sin ponderar)
+// =====================================================================================
+
+print('Visualizando y exportando indicadores normalizados (sin ponderar)...');
+
+var normalizedIndicatorProperties = [
+  'norm_ndvi',
+  'norm_ndwi_mcfeeters', // *** CAMBIO CLAVE AQUÍ ***
+  'norm_ndwi_gao',       // *** CAMBIO CLAVE AQUÍ ***
+  'norm_distConecoInteres',
+  'norm_indiceConeco'
+];
+
+// Reutilizamos las imágenes raster normalizadas calculadas en la sección 3
+// y preparamos las de factores antropogénicos para visualización raster.
+
+// Para Amenaza y VGI_Interes, necesitamos crearlos como imágenes a partir de la FeatureCollection
+// porque son propiedades por polígono, no calculadas a nivel de píxel originalmente.
+
+// Normaliza 'Amenaça' (0-4) a 0-1, donde 0 es alta amenaza (mal) y 1 es baja amenaza (bien).
+var amenazaRaster = ee.Image(0).toFloat().paint(habitatsCosterosSalinos, 'Amenaça').divide(4).not().rename('amenaza_norm');
+// Normaliza 'VGI_Intere' (0-10) a 0-1, donde 0 es bajo interés y 1 es alto interés.
+var vgiInteresRaster = ee.Image(0).toFloat().paint(habitatsCosterosSalinos, 'VGI_Intere').divide(10).rename('vgi_interes_norm');
+
+// Calcula presionCambioUso_norm a nivel de píxel para visualización.
+// Primero, remapear las coberturas a 1 (natural) o 2 (antropizada)
+var naturales_vals_px = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 37, 38, 39, 41];
+var antropizadas_vals_px = [1, 2, 3, 4, 5, 6, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 40];
+var cobertura2009_px = ee.Image(ASSET_ID_COBERTURA_2009);
+var cobertura2023_px = ee.Image(ASSET_ID_COBERTURA_2023);
+var cat2009_px = ee.Image(0).where(cobertura2009_px.remap(naturales_vals_px, ee.List.repeat(1, naturales_vals_px.length)), 1)
+                          .where(cobertura2009_px.remap(antropizadas_vals_px, ee.List.repeat(2, antropizadas_vals_px.length)), 2);
+var cat2023_px = ee.Image(0).where(cobertura2023_px.remap(naturales_vals_px, ee.List.repeat(1, naturales_vals_px.length)), 1)
+                          .where(cobertura2023_px.remap(antropizadas_vals_px, ee.List.repeat(2, antropizadas_vals_px.length)), 2);
+var mapaTransicion_px = cat2009_px.multiply(10).add(cat2023_px).rename('transicion');
+var areaPerdida_px = mapaTransicion_px.eq(12); // Transición de natural a antropizado
+
+var presionCambioUso_norm_raster = areaPerdida_px.eq(0).rename('presionCambioUso_norm').toFloat();
+
+
+// Combina todas las imágenes raster normalizadas para tener una única imagen con todas las bandas
+var allNormalizedRasterIndicators = indicadoresNormalizados
+  .addBands(presionCambioUso_norm_raster)
+  .addBands(amenazaRaster)
+  .addBands(vgiInteresRaster)
+  .selfMask(); // Aplica la máscara general de hábitats
+
+// Incluimos los nuevos nombres en la lista de propiedades a procesar
+normalizedIndicatorProperties = normalizedIndicatorProperties.concat([
+  'presionCambioUso_norm',
+  'amenaza_norm',
+  'vgi_interes_norm'
+]);
+
+
+// Define una paleta de colores para los indicadores normalizados (generalmente de verde a rojo o viceversa)
+var normalizedPalette = ['FF0000', 'FFFF00', '00FF00']; // Rojo (malo) a Verde (bueno)
+
+// Itera sobre cada propiedad de indicador normalizado para visualizar y exportar
+normalizedIndicatorProperties.forEach(function(propertyName) {
+  var vizParams = {min: 0, max: 1, palette: normalizedPalette};
+  
+  // Añade la capa al mapa
+  Map.addLayer(allNormalizedRasterIndicators.select(propertyName), vizParams, 'Normalizado: ' + propertyName.replace('norm_', '').replace('_norm', ''), false);
+  
+  // Exporta la imagen a Google Drive
+  Export.image.toDrive({
+    image: allNormalizedRasterIndicators.select(propertyName),
+    description: 'Raster_Normalizado_' + propertyName.replace('norm_', '').replace('_norm', ''),
+    folder: 'TFM_Resultados_GEE/Indicadores_Normalizados', // Nueva subcarpeta para indicadores normalizados
+    fileNamePrefix: 'Indicador_Normalizado_' + propertyName.replace('norm_', '').replace('_norm', ''),
+    region: regionAnalisis,
+    scale: 10,
+    maxPixels: 1e13
+  });
+});
+
+// // --- Exportar la colección de hábitats con su índice y clasificación a un asset de GEE ---
+// Export.table.toAsset({
+//   collection: habitatsConIndice,
+//   description: 'Habitats_Condicion_Integrada_Catalunya',
+//   assetId: 'Habitats_Condicion_Integrada_Catalunya'
+// });
+
+// // --- Exportar la colección de hábitats con su clasificación a un archivo SHP en Google Drive ---
+// Export.table.toDrive({
+//   collection: habitatsConIndice,
+//   description: 'Habitats_Clasificacion_Condicion_SHP', // Nombre de la tarea de exportación
+//   folder: 'TFM_Resultados_GEE', // Carpeta en tu Google Drive donde se guardará el SHP (asegúrate de que exista)
+//   fileNamePrefix: 'Clasificacion_Condicion_Habitats', // Prefijo del nombre del archivo SHP
+//   fileFormat: 'SHP', // Formato de archivo Shapefile
+//   selectors: ['H1', 'name', 'INDICE_CONDICION', 'CONDICION_FINAL', 'CONDICION_CODE', 'areaPerdidaHa'] // Propiedades a incluir en el SHP
+// });
+
+// =====================================================================================
+// 6. CÓDIGOS DE EXPORTACIÓN DE RÁSTER (AÑADIR AL FINAL)
+// =====================================================================================
+
+// --- Exportar el RÁSTER del Índice de Condición (valores 0-1) a Google Drive ---
+Export.image.toDrive({
+  image: imagenIndice,                  // La imagen con los valores continuos
+  description: 'Raster_Indice_Condicion_Continuo', // Nombre de la tarea en la pestaña "Tasks"
+  folder: 'TFM_Resultados_GEE',          // Carpeta en tu Google Drive
+  fileNamePrefix: 'Indice_Condicion',    // Nombre del archivo GeoTIFF
+  region: regionAnalisis,                // El área de interés que ya definiste
+  scale: 10,                             // Resolución del píxel en metros (ajusta según necesites)
+  maxPixels: 1e13                        // Límite de píxeles para la exportación
+});
+
+// --- Exportar el RÁSTER de la Clasificación (valores 1, 2, 3) a Google Drive ---
+Export.image.toDrive({
+  image: imagenClasificada.toByte(),    // La imagen clasificada (convertida a Byte para optimizar)
+  description: 'Raster_Clasificacion_Condicion', // Nombre de la tarea en la pestaña "Tasks"
+  folder: 'TFM_Resultados_GEE',
+  fileNamePrefix: 'Clasificacion_Condicion',
+  region: regionAnalisis,
+  scale: 10,
+  maxPixels: 1e13
+});
+
+// =====================================================================================
+// 7. ANÁLISIS DE ÁREAS POR CLASE DE CONDICIÓN
+// =====================================================================================
+
+// Filtra solo los hábitats que tienen una clasificación válida para el análisis.
+var habitatsValidos = habitatsConIndice.filter(ee.Filter.notNull(['CONDICION_FINAL']));
+
+// Función para añadir una propiedad con el área en hectáreas a cada polígono.
+var agregarAreaHa = function(feature) {
+  return feature.set('area_ha', feature.geometry().area().divide(10000));
+};
+
+// Aplica la función a los hábitats válidos.
+var habitatsConArea = habitatsValidos.map(agregarAreaHa);
+
+// Usa un reductor para agrupar por 'CONDICION_FINAL' y sumar 'area_ha'.
+var areaPorClase = habitatsConArea.reduceColumns({
+  selectors: ['CONDICION_FINAL', 'area_ha'],
+  reducer: ee.Reducer.sum().group({
+    groupField: 0, // Índice de la propiedad para agrupar ('CONDICION_FINAL')
+    groupName: 'clase',
+  })
+});
+
+// Imprime los resultados de forma clara en la consola usando .evaluate()
+print('📊 Calculando análisis de áreas...');
+areaPorClase.evaluate(function(resultados) {
+  // Comprueba si el diccionario de resultados no está vacío.
+  if (resultados && resultados.groups && resultados.groups.length > 0) {
+    print('--- Resumen de Áreas por Condición ---');
+    var areaTotalCalculada = 0;
+    
+    // Itera sobre cada grupo (cada clase) para imprimir su área.
+    resultados.groups.forEach(function(grupo) {
+      var nombreClase = grupo.clase;
+      var areaHectareas = grupo.sum;
+      areaTotalCalculada += areaHectareas;
+      print('▶ ' + nombreClase + ': ' + areaHectareas.toFixed(2) + ' hectáreas');
+    });
+    
+    print('------------------------------------');
+    print('Área Total Analizada: ' + areaTotalCalculada.toFixed(2) + ' hectáreas');
+    print('------------------------------------');
+    
+  } else {
+    // Mensaje si no se encontraron resultados para analizar.
+    print('⚠️ No se encontraron hábitats con datos válidos para realizar el análisis de áreas.');
+  }
+});
+// --- GRÁFICOS ADICIONALES SOLICITADOS ---
+
+// ### Gráficos Adicionales
+
+// #### 1. Histograma de Distribución de Valores del Índice
+// Histograma de distribución de valores del índice
+var histoIndice = ui.Chart.feature.histogram(habitatsConIndice, 'INDICE_CONDICION', 30) // 30 buckets/bins
+  .setOptions({
+    title: 'Distribución del Índice Compuesto de Condición',
+    hAxis: {title: 'Valor del Índice de Condición'},
+    vAxis: {title: 'Número de Hábitats'},
+    legend: {position: 'none'}
+  });
+print('Histograma del Índice Compuesto:', histoIndice);
+
+// 2. Gráfico de Media del Índice por Tipo de Hábitat
+var mediaPorHabitat = ui.Chart.feature.groups({
+  features: habitatsConIndice,
+  xProperty: PROPIEDAD_TIPO_HABITAT, // Using the PROPIEDAD_TIPO_HABITAT ('H1') variable
+  yProperty: 'INDICE_CONDICION',
+  seriesProperty: PROPIEDAD_TIPO_HABITAT // Using the PROPIEDAD_TIPO_HABITAT ('H1') variable
+}).setChartType('ColumnChart')
+  .setOptions({
+    title: 'Media del Índice por Tipo de Hábitat',
+    hAxis: {title: 'Tipo de Hábitat (Código H1)', slantedText: true, slantedTextAngle: 45}, // Added slanted text for readability
+    vAxis: {title: 'Media del Índice de Condición'},
+    legend: {position: 'none'},
+    colors: ['#1a9641']
+  });
+print('Gráfico de Media por Tipo de Hábitat:', mediaPorHabitat);
